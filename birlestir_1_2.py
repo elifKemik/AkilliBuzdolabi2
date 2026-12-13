@@ -6,7 +6,7 @@ Fotoğraf -> YOLO v7 nesneleri bulur -> tazelik sınıfıysa kutuyu orijinal
 
 Gerekli dosyalar:
     best_v7.pt                       (YOLO, 26 sınıf)
-    tazelik_efficientnet_b0.onnx     (arkadaşınızın tazelik modeli)
+    tazelik_v3_dinov2.onnx, tazelik_elif_efficientnet_b0.onnx   (tazelik modelleri)
 
 Kurulum : pip install ultralytics onnxruntime
 Kullanım: python birlestir_1_2.py foto1.jpg foto2.jpg ...
@@ -22,13 +22,14 @@ import onnxruntime as ort
 from ultralytics import YOLO
 
 YOLO_YOLU    = 'best_v7.pt'
-TAZELIK_YOLU = 'tazelik_efficientnet_b0.onnx'
+from birlestir_hepsi import tazelik_oturumlari, tazelik_olasilik, yerel_tazelik   # aynı modeller, aynı karar
 CIKTI        = 'sonuc'
 YOLO_GUVEN   = 0.40          # bunun altındaki tespitler yok sayılır
 MIN_KIRPIM   = 32            # bundan küçük kırpımda tazelik sorulmaz
 
 # Tazelik modeline gidecek sınıflar (İSİMLE seçiliyor, numarayla değil)
-TAZELIK = {'tomato', 'banana', 'cucumber', 'brinjal'}
+from birlestir_hepsi import TAZELIK_MODELLERI
+TAZELIK = {u for u in TAZELIK_MODELLERI if u != 'diger'}   # eğittiğimiz modellerin baktığı ürünler
 
 # Tazelik modelinin çıktı sırası (checkpoint'teki 'siniflar' alanı)
 TAZELIK_SINIFLARI = ['taze', 'orta', 'curuk']
@@ -39,19 +40,14 @@ TAZELIK_SINIFLARI = ['taze', 'orta', 'curuk']
 ORTALAMA = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD      = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-def on_isle(kirpim_bgr):
-    rgb = cv2.cvtColor(kirpim_bgr, cv2.COLOR_BGR2RGB)
-    rgb = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA)
-    x = (rgb.astype(np.float32) / 255.0 - ORTALAMA) / STD
-    return x.transpose(2, 0, 1)[None]              # (1, 3, 224, 224)
+# on_isle birlestir_hepsi.py'den alınıyor (küçük kırpımları INTER_LINEAR ile büyütür).
 
-RENK = {'taze': (0, 170, 0), 'orta': (0, 165, 255), 'curuk': (0, 0, 230), None: (200, 120, 0)}
+RENK = {'taze': (0, 170, 0), 'orta': (0, 165, 255), 'curuk': (0, 0, 230), 'belirsiz': (150, 150, 150), None: (200, 120, 0)}
 
 
 def main(fotolar):
     yolo = YOLO(YOLO_YOLU)
-    tazelik = ort.InferenceSession(TAZELIK_YOLU, providers=['CPUExecutionProvider'])
-    giris_adi = tazelik.get_inputs()[0].name
+    tazelik = tazelik_oturumlari()
     print('YOLO sınıf sayısı:', len(yolo.names))
 
     os.makedirs(f'{CIKTI}/isaretli', exist_ok=True)
@@ -76,9 +72,8 @@ def main(fotolar):
             if sinif in TAZELIK:
                 kirpim = goruntu[y1:y2, x1:x2]
                 if min(kirpim.shape[:2]) >= MIN_KIRPIM:
-                    logit = tazelik.run(None, {giris_adi: on_isle(kirpim)})[0][0]
-                    p = np.exp(logit - logit.max()); p /= p.sum()
-                    durum = TAZELIK_SINIFLARI[int(p.argmax())]
+                    p = tazelik_olasilik(tazelik, kirpim, sinif)          # ana modelin olasılıkları (CSV için)
+                    durum = yerel_tazelik(tazelik, kirpim, sinif)[0] or 'belirsiz'   # arayüzdekiyle aynı karar
                     olas = [round(float(v), 3) for v in p]
                     cv2.imwrite(f'{CIKTI}/kirpmalar/{sinif}_{durum}_{ad_foto}_{i}.jpg', kirpim)
 

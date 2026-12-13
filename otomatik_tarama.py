@@ -49,7 +49,8 @@ KARANLIK_ESIGI = 25        # ortalama parlaklık (0-255) bunun altındaysa taram
 ISINMA_KARESI  = 10        # kamera açılınca ışığa alışsın diye atılan ilk kareler
 UZANTILAR      = ('.jpg', '.jpeg', '.png')
 
-OLAY_METNI = {'eklendi': 'EKLENDİ', 'cikarildi': 'ÇIKARILDI', 'tazelik': 'TAZELİK'}
+OLAY_METNI = {'eklendi': 'EKLENDİ', 'cikarildi': 'ÇIKARILDI', 'tazelik': 'TAZELİK',
+              'iyilesme_bekliyor': 'KONTROL'}     # daha taze görüldü, bir sonraki taramada doğrulanacak
 
 
 # ------------------------------------------------------------------
@@ -62,7 +63,7 @@ def olaylari_yazdir(db, zaman):
         return
     for o in olaylar:
         ek = f"  ({o['aciklama']})" if o['aciklama'] else ''
-        print(f"   * {OLAY_METNI[o['olay']]:10s} {o['urun']}{ek}")
+        print(f"   * {OLAY_METNI.get(o['olay'], o['olay']):10s} {o['urun']}{ek}")
 
 
 def envanteri_yazdir(db, zaman):

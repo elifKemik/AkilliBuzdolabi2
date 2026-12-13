@@ -3,3 +3,4 @@ onnxruntime
 opencv-python
 numpy
 flask
+# masaüstü arayüzü için (isteğe bağlı): pip install flet==1.1.4

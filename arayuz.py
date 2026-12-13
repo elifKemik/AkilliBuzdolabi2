@@ -2,14 +2,29 @@
 Akıllı Buzdolabı - Web arayüzü
 ==============================
 1. YOLO + 2. tazelik + 3. raf ömrü sistemini tarayıcıda kullanmak için.
-4. Saklama koşulları önerileri + buzdolabındaki ürünlerle yemek önerileri sayfası.
+Saklama koşulları önerileri, buzdolabındaki ürünlerle yemek önerileri ve bildirimler sayfası.
 
 Aynı klasörde olması gerekenler:
-    best_v7.pt, tazelik_v3_dinov2.onnx, tazelik_elif_efficientnet_b0.onnx, birlestir_hepsi.py, raf_omru.py
+    best_v7.pt, tazelik_v3_dinov2.onnx, tazelik_elif_efficientnet_b0.onnx,
+    birlestir_hepsi.py, raf_omru.py
     (isteğe bağlı) test_paket/test/images/  -> "Örnek fotoğraflar" için
 
-Kurulum : pip install flask
-Çalıştır: python arayuz.py   ->  tarayıcıda http://127.0.0.1:5000
+Kurulum : pip install -r requirements.txt
+Çalıştır: python arayuz.py  ->  tarayıcıda http://127.0.0.1:5000
+Masaüstü penceresi için: python arayuz_flet.py
+
+Neler var:
+- Tazelik kararı seçimi: eğittiğimiz modeller / modeller + Ollama kontrolü / sadece Ollama
+  (ürüne göre hangi modelin baktığı birlestir_hepsi.py başında). Ollama kapalıysa model kullanılır, uyarı çıkar.
+- "Emin değilim": model kararsızsa ürün "gözle kontrol et" olarak gösterilir, raf ömrü temkinli
+  (orta taze süresiyle) hesaplanır.
+- Takip modu: fotoğraflar aynı dolabın farklı saatleri sayılır. Son fotoğrafa göre girenler / çıkanlar.
+  * Kurtarma: kayıtlı ürün bu fotoğrafta düşük güvenle (0.20-0.40) eski yerinde görüldüyse geri alınır.
+  * Konum hafızası: çürüyüp rengi değişen ürünü YOLO aynı yerde başka bir şey sandıysa
+    (çürük salatalık -> muz) eski adıyla düzeltilir. Yeni tespit taze görünüyorsa dokunulmaz.
+- Bildirimler: süresi dolmak üzere olan veya çürük görünen ürünler için (okunmamış sayısı rozetle).
+- Veritabanı davranışı raf_omru.py'de (iyileşme iki fotoğrafta doğrulanır, çürüğün yerine taze
+  gelirse aynı fotoğrafta "eskisi çıktı, yenisi girdi").
 """
 
 import os, base64, glob, sqlite3
@@ -18,13 +33,15 @@ from datetime import datetime, timedelta
 import cv2
 from flask import Flask, request, jsonify, Response
 
-import raf_omru
+import raf_omru                       # (raf_omru5 + 14 ürünlük tazelik listesi)
+import birlestir_hepsi               # tazelik: ürüne göre model (v3 / Elif) + isteğe bağlı Ollama
 from birlestir_hepsi import Sistem
-from raf_omru import kalan_gun, TAZELIK, son_olaylar
+from raf_omru import kalan_gun, TAZELIK, son_olaylar, tarama_isle, iou, ESLESME_IOU
 
 KLASOR   = os.path.dirname(os.path.abspath(__file__))
 YUKLEME  = os.path.join(KLASOR, 'yuklenenler')
 ORNEKLER = os.path.join(KLASOR, 'test_paket', 'test', 'images')
+DB_YOLU  = os.environ.get('BUZDOLABI_DB') or os.path.join(KLASOR, 'buzdolabi.db')
 os.makedirs(YUKLEME, exist_ok=True)
 
 TR = {
@@ -38,13 +55,16 @@ TR = {
     'potato': ('Patates', '🥔'), 'shrimp': ('Karides', '🦐'), 'stawberry': ('Çilek', '🍓'),
     'sweet potato': ('Tatlı patates', '🍠'), 'tomato': ('Domates', '🍅'),
 }
-TAZELIK_TR = {'taze': 'Taze', 'orta': 'Orta taze', 'curuk': 'Çürük görünüyor'}
+TAZELIK_TR = {'taze': 'Taze', 'orta': 'Orta taze', 'curuk': 'Çürük görünüyor', 'belirsiz': 'Emin değilim'}
 
 # Takip modu: fotoğraflar aynı dolabın farklı saatleri sayılır, liste silinmez.
 # Bir ürün art arda bu kadar fotoğrafta görünmezse "çıkarıldı" sayılır.
-TAKIP_KAYIP = 2
+TAKIP_KAYIP = 1      # takip modunda: fotoğrafta görülmeyen ürün hemen çıkanlara düşer
+
+# "Emin değilim" kararı artık birlestir_hepsi.py'de veriliyor (ürüne göre eşikler orada).
 ASCII = str.maketrans('çğıöşüÇĞİÖŞÜ', 'cgiosuCGIOSU')
-RENK_BGR = {'taze': (85, 122, 61), 'orta': (73, 185, 233), 'curuk': (45, 65, 200), None: (50, 58, 30)}
+RENK_BGR = {'taze': (85, 122, 61), 'orta': (73, 185, 233), 'curuk': (45, 65, 200),
+            'belirsiz': (157, 167, 143), None: (50, 58, 30)}
 
 # ---------------------------------------------------------------------------
 # Saklama koşulları:  sınıf -> (nerede saklanır, yaklaşık süre, ipucu)
@@ -220,16 +240,65 @@ YEMEKLER = [
 ]
 
 app = Flask(__name__)
-sistem = Sistem(os.path.join(KLASOR, 'buzdolabi.db'))
+sistem = Sistem(DB_YOLU)
 raf_omru.KAYIP_TARAMA = TAKIP_KAYIP
 zaman_farki = {'gun': 0, 'saat': 0}   # sunum için "zamanı ileri sar"
 
 
+# ---------------------------------------------------------------------------
+# Bildirimler (bellekte; veritabanına yazılmaz)
+# ---------------------------------------------------------------------------
+HEMEN_ESIK = 1.0                 # arayüzdeki "Hemen tüket" grubu: kalan <= 1 gün
+BILDIRIMLER = []                 # [{'no','envanter_id','ad','emoji','neden','mesaj','zaman','okundu','dolapta'}]
+BILDIRILEN = {}                  # envanter_id -> son bildirilen neden ('sure' / 'curuk')
+
+
+def bildirimleri_sil():
+    BILDIRIMLER.clear()
+    BILDIRILEN.clear()
+
+
+def bildirim_guncelle(urunler, an):
+    """Hemen tüket grubuna yeni düşen (veya çürük görünmeye başlayan) ürünler için bildirim üretir."""
+    hemen = set()
+    for u in urunler:
+        if u['kalan'] > HEMEN_ESIK:
+            continue
+        hemen.add(u['id'])
+        neden = 'curuk' if u['tazelik_kod'] == 'curuk' else 'sure'
+        onceki = BILDIRILEN.get(u['id'])
+        if onceki == neden or onceki == 'curuk':
+            continue                                   # zaten bildirildi
+        if neden == 'curuk':
+            mesaj = 'Çürük görünüyor, kontrol edip at.'
+        elif u['kalan'] <= 0:
+            mesaj = 'Saklama süresi doldu, tüketmeden önce kontrol et.'
+        elif u['kalan'] < 1:
+            mesaj = f"{max(1, round(u['kalan'] * 24))} saat içinde tüketilmeli."
+        else:
+            mesaj = '1 gün içinde tüketilmeli.'
+        BILDIRILEN[u['id']] = neden
+        BILDIRIMLER.append({'no': len(BILDIRIMLER) + 1, 'envanter_id': u['id'], 'ad': u['ad'],
+                            'emoji': u['emoji'], 'neden': neden, 'mesaj': mesaj,
+                            'zaman': an.strftime('%d.%m %H:%M'), 'okundu': False, 'dolapta': True})
+    aktif = {u['id'] for u in urunler}
+    for b in BILDIRIMLER:
+        b['dolapta'] = b['envanter_id'] in aktif
+    for eid in list(BILDIRILEN):
+        if eid not in hemen:                           # dolaptan çıktı / grup dışına çıktı
+            del BILDIRILEN[eid]
+
+
+def okunmamis_sayisi():
+    return sum(not b['okundu'] for b in BILDIRIMLER)
+
+
 def listeyi_sil():
-    """Envanteri ve olay kayıtlarını siler."""
+    """Envanteri, olay kayıtlarını ve bildirimleri siler."""
     sistem.db.execute("DELETE FROM envanter")
     sistem.db.execute("DELETE FROM olaylar")
     sistem.db.commit()
+    bildirimleri_sil()
 
 
 listeyi_sil()                         # sunucu her açıldığında dolap boş başlasın
@@ -239,24 +308,38 @@ def simdi():
     return datetime.now() + timedelta(days=zaman_farki['gun'], hours=zaman_farki['saat'])
 
 
-OLAY_TR = {'eklendi': 'eklendi', 'cikarildi': 'çıkarıldı', 'tazelik': 'tazeliği değişti'}
+OLAY_TR = {'eklendi': 'eklendi', 'cikarildi': 'çıkarıldı', 'tazelik': 'tazeliği değişti',
+           'iyilesme_bekliyor': 'kontrol ediliyor', 'tazelik_yok_sayildi': 'tazeliği korundu'}
 
 
-def hareketler_json(adet=15):
-    """Son hareketler: en yeni olay en üstte."""
+def hareketler_json(adet=60):
+    """Bütün olaylar, en yeni en üstte. Arayüz bunları Girenler / Çıkanlar / Tazelik diye ayırır."""
     liste = []
     for o in son_olaylar(sistem.db, adet):
         ad, emoji = TR.get(o['urun'], (o['urun'], '🥫'))
         aciklama = o['aciklama'] or ''
+        tz, _, ek = aciklama.partition('|')          # "orta|yenilendi" -> ("orta", "yenilendi")
         if o['olay'] == 'tazelik':
             onceki, sonraki = (aciklama.split(' -> ') + [''])[:2]
             aciklama = f"{TAZELIK_TR.get(onceki, onceki)} → {TAZELIK_TR.get(sonraki, sonraki)}"
         elif o['olay'] == 'eklendi':
-            aciklama = TAZELIK_TR.get(aciklama, '')
+            aciklama = TAZELIK_TR.get(tz, '')
+            if ek == 'yenilendi':
+                aciklama += ' · eskisinin yerine kondu'
         elif o['olay'] == 'cikarildi':
-            aciklama = ''
-        liste.append({'olay': o['olay'], 'metin': f"{ad} {OLAY_TR[o['olay']]}", 'emoji': emoji,
-                      'aciklama': aciklama,
+            aciklama = f"Son durumu: {TAZELIK_TR[tz]}" if tz in TAZELIK_TR else ''
+            if ek == 'yenilendi':
+                aciklama += ' · yerine yenisi kondu'
+        elif o['olay'] == 'iyilesme_bekliyor':
+            onceki, sonraki = (aciklama.split(' -> ') + [''])[:2]
+            aciklama = (f"{TAZELIK_TR.get(onceki, onceki)} iken {TAZELIK_TR.get(sonraki, sonraki).lower()} "
+                        f"görüldü. Yenisi mi kondu? Bir sonraki fotoğrafta doğrulanacak.")
+        elif o['olay'] == 'tazelik_yok_sayildi':
+            onceki, sonraki = (aciklama.split(' -> ') + [''])[:2]
+            aciklama = (f"{TAZELIK_TR.get(onceki, onceki)} olarak kaldı "
+                        f"(model {TAZELIK_TR.get(sonraki, sonraki).lower()} dedi)")
+        liste.append({'olay': o['olay'], 'son': o['zaman'] == SON_TARAMA['zaman'], 'metin': f"{ad} {OLAY_TR.get(o['olay'], o['olay'])}",
+                      'ad': ad, 'emoji': emoji, 'aciklama': aciklama,
                       'saat': datetime.fromisoformat(o['zaman']).strftime('%d.%m %H:%M')})
     return liste
 
@@ -268,6 +351,8 @@ def isaretli_gorsel(foto, tespitler):
         renk = RENK_BGR[t['tazelik']]
         ad = TR.get(t['sinif'], (t['sinif'], ''))[0]
         yazi = ad + (f" - {TAZELIK_TR[t['tazelik']]}" if t['tazelik'] else '')
+        if t.get('konumdan') or t.get('hafizadan'):
+            yazi += ' *'                        # * = hafızadan tanındı (konum / düşük güven)
         yazi = yazi.translate(ASCII)            # OpenCV Türkçe harf çizemiyor
         cv2.rectangle(img, (x1, y1), (x2, y2), renk, 2)
         (w, h), _ = cv2.getTextSize(yazi, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
@@ -285,8 +370,8 @@ def envanter_json():
     for s in db.execute("SELECT e.*, r.taze_gun, r.orta_gun FROM envanter e "
                         "JOIN urun_raf_omru r ON r.urun = e.urun WHERE e.aktif = 1"):
         k = kalan_gun(db, s, an)
-        if s['urun'] in TAZELIK and s['tazelik'] == 'orta':
-            toplam = s['orta_gun']
+        if s['urun'] in TAZELIK and s['tazelik'] in ('orta', 'belirsiz'):
+            toplam = s['orta_gun']      # belirsiz: temkinli olarak orta taze süresiyle hesaplanır
         else:
             toplam = s['taze_gun']
         ad, emoji = TR.get(s['urun'], (s['urun'], '🥫'))
@@ -299,8 +384,24 @@ def envanter_json():
             'sinif': s['urun'],
         })
     urunler.sort(key=lambda u: u['kalan'])
+    bildirim_guncelle(urunler, an)
     return {'simdi': an.strftime('%d.%m.%Y %H:%M'), 'gun_farki': zaman_farki['gun'],
-            'saat_farki': zaman_farki['saat'], 'urunler': urunler, 'hareketler': hareketler_json()}
+            'saat_farki': zaman_farki['saat'], 'urunler': urunler, 'hareketler': hareketler_json(),
+            'bildirim_okunmamis': okunmamis_sayisi(),
+            'yeni_bildirimler': [b for b in BILDIRIMLER if not b['okundu']][-3:]}
+
+
+@app.get('/api/bildirimler')
+def bildirimler():
+    envanter_json()                                    # zamana göre yeni düşenler varsa ekle
+    return jsonify({'bildirimler': list(reversed(BILDIRIMLER)), 'okunmamis': okunmamis_sayisi()})
+
+
+@app.post('/api/bildirimler/okundu')
+def bildirimler_okundu():
+    for b in BILDIRIMLER:
+        b['okundu'] = True
+    return jsonify({'okunmamis': 0})
 
 
 @app.get('/')
@@ -314,6 +415,141 @@ def durum():
     zaman_farki['gun'] = zaman_farki['saat'] = 0
     ornekler = sorted(os.path.basename(p) for p in glob.glob(os.path.join(ORNEKLER, 'DSC_57*.jpg')))[:6]
     return jsonify({**envanter_json(), 'ornekler': ornekler})
+
+
+KONUM_IOU = 0.5   # eski ürünle bu kadar örtüşen başka sınıf tespiti "o ürün" sayılır
+KONUM_IOU_TAZELIK = 0.75   # arayuz13: başka bir TAZELİK ürünü sanılan tespit için daha sıkı örtüşme
+
+
+KAYNAK = {'deger': 'yerel'}   # tazelik kararı: 'yerel' | 'birlikte' | 'ollama' (sayfadaki seçim)
+KURTARMA_GUVEN = 0.20   # takip modunda kayıtlı ürünü geri almak için bakılan en düşük YOLO güveni
+KURTARMA_IOU   = 0.50   # düşük güvenli kutu ürünün eski kutusuyla en az bu kadar örtüşmeli
+
+
+def yolo_tespit(yol):
+    """
+    YOLO + tazelik (birlestir_hepsi.Sistem.tara ile aynı), ama veritabanına yazmadan.
+    YOLO tek sefer KURTARMA_GUVEN ile çalışır:
+      tespitler : güven >= YOLO_GUVEN (0.40) olanlar  -> arayuz8 ile aynı liste
+      dusukler  : KURTARMA_GUVEN <= güven < YOLO_GUVEN olanlar (tazelik ölçülmez, sadece aday)
+    """
+    sonuc = sistem.yolo(yol, conf=KURTARMA_GUVEN, verbose=False)[0]
+    goruntu = sonuc.orig_img
+    tespitler, dusukler = [], []
+    for kutu in sonuc.boxes:
+        ad = sonuc.names[int(kutu.cls)]
+        x1, y1, x2, y2 = map(float, kutu.xyxy[0])
+        guven = float(kutu.conf)
+        if guven < birlestir_hepsi.YOLO_GUVEN:
+            dusukler.append({'sinif': ad, 'kutu': (x1, y1, x2, y2), 'guven': guven})
+            continue
+        tz, neden = None, ''
+        if ad in TAZELIK:
+            tz, neden = tazelik_kirpimdan(goruntu, (x1, y1, x2, y2), ad)
+        tespitler.append({'sinif': ad, 'kutu': (x1, y1, x2, y2), 'tazelik': tz, 'neden': neden})
+        print(f'   {ad:12s} güven {guven:.2f}' + (f'  -> {tz}' if tz else '') + (f'  [{neden}]' if neden else ''))
+    return tespitler, goruntu, dusukler
+
+
+def dusuk_guvenden_kurtar(tespitler, dusukler, goruntu):
+    """
+    Takip modu. Listede kayıtlı bir tazelik ürünü bu fotoğrafta kendi adıyla (0.40+) görülmediyse,
+    aynı sınıftan ve eski yeriyle örtüşen düşük güvenli bir YOLO kutusu var mı bakılır.
+    Varsa ürün o kutuyla tespit listesine eklenir (çürüyüp koyulaşınca YOLO güveni düşüyor).
+    """
+    sistem.db.row_factory = sqlite3.Row
+    aktifler = sistem.db.execute("SELECT * FROM envanter WHERE aktif = 1").fetchall()
+    kullanilan = set()
+    for a in aktifler:
+        if a['urun'] not in TAZELIK:
+            continue
+        a_kutu = (a['x1'], a['y1'], a['x2'], a['y2'])
+        if any(t['sinif'] == a['urun'] and iou(t['kutu'], a_kutu) >= ESLESME_IOU for t in tespitler):
+            continue                                    # zaten normal tespit edildi
+        aday, en_iyi = None, KURTARMA_IOU
+        for i, d in enumerate(dusukler):
+            if i in kullanilan or d['sinif'] != a['urun']:
+                continue
+            o = iou(d['kutu'], a_kutu)
+            if o >= en_iyi:
+                aday, en_iyi = i, o
+        if aday is None:
+            continue
+        kullanilan.add(aday)
+        d = dusukler[aday]
+        tz, neden = tazelik_kirpimdan(goruntu, d['kutu'], d['sinif'])
+        print(f"[kurtarma] {d['sinif']} güven {d['guven']:.2f} < {birlestir_hepsi.YOLO_GUVEN} "
+              f"ama eski yeriyle örtüşüyor (IoU {en_iyi:.2f}) -> geri alındı" + (f'  -> {tz}' if tz else ''))
+        tespitler.append({'sinif': d['sinif'], 'kutu': d['kutu'], 'tazelik': tz, 'neden': neden,
+                          'hafizadan': True, 'yolo_guven': d['guven']})
+
+
+def tazelik_kirpimdan(goruntu, kutu, urun=None):
+    H, W = goruntu.shape[:2]
+    x1, y1, x2, y2 = kutu
+    kirpim = goruntu[max(0, int(y1)):min(H, int(y2)), max(0, int(x1)):min(W, int(x2))]
+    # (karar, neden). karar: taze / orta / curuk / belirsiz, ya da None (bu üründe bakılmıyor)
+    karar, guven, neden = sistem.tazelik_karari(kirpim, urun, KAYNAK['deger'])
+    return karar, neden
+
+
+def konum_hafizasi(tespitler, goruntu):
+    """
+    Takip modunda kamera sabit. Dolaptaki bir tazelik ürünü (ör. muz) bu fotoğrafta kendi adıyla
+    görülmediyse ama TAM AYNI YERDE başka bir sınıf (ör. patates; arayuz13'ten beri taze görünmeyen
+    başka bir tazelik ürünü de, ör. çürük salatalık -> muz) bulunduysa, bu büyük ihtimalle
+    çürüyüp rengi değiştiği için YOLO'nun yanlış tanıdığı aynı üründür.
+    O tespit eski ürünün adıyla yeniden etiketlenir ve tazeliği yeniden ölçülür.
+    """
+    sistem.db.row_factory = sqlite3.Row
+    aktifler = sistem.db.execute("SELECT * FROM envanter WHERE aktif = 1").fetchall()
+    for a in aktifler:
+        if a['urun'] not in TAZELIK:
+            continue
+        a_kutu = (a['x1'], a['y1'], a['x2'], a['y2'])
+        # Kendi adıyla görüldüyse sorun yok
+        if any(t['sinif'] == a['urun'] and iou(t['kutu'], a_kutu) >= ESLESME_IOU for t in tespitler):
+            continue
+        # Aynı yerdeki başka sınıf tespiti var mı?
+        aday, en_iyi = None, KONUM_IOU
+        for t in tespitler:
+            if t.get('konumdan') or t.get('hafizadan') or t['sinif'] == a['urun']:
+                continue
+            # arayuz13: başka bir TAZELİK ürünü sanıldıysa (ör. çürük salatalık -> muz) sadece
+            # tespit taze GÖRÜNMÜYORSA yeniden etiketle. Taze görünüyorsa yeni bir ürün olabilir.
+            if t['sinif'] in TAZELIK and t.get('tazelik') in ('taze', None):
+                continue
+            o = iou(t['kutu'], a_kutu)
+            if t['sinif'] in TAZELIK and o < KONUM_IOU_TAZELIK:
+                continue
+            # O tespit zaten dolapta kendi adıyla kayıtlı bir ürünse (gerçek patates) dokunma
+            kendi_kaydi = any(b['urun'] == t['sinif'] and
+                              iou(t['kutu'], (b['x1'], b['y1'], b['x2'], b['y2'])) >= ESLESME_IOU
+                              for b in aktifler)
+            if o >= en_iyi and not kendi_kaydi:
+                aday, en_iyi = t, o
+        if aday:
+            print(f"[konum] {aday['sinif']} ({aday.get('tazelik')}) -> {a['urun']} (aynı yer, IoU {en_iyi:.2f})")
+            aday['sinif'] = a['urun']
+            aday['konumdan'] = True
+            # Yeni kutu yanındaki ürünleri de kapsayabilir (ör. "tatlı patates" kutusu domates + limonlar).
+            # Kamera sabit olduğu için ürünün ESKİ kutusunu kullan: kırpım sadece o ürünü içersin.
+            aday['kutu'] = tuple(float(v) for v in a_kutu)
+            aday['tazelik'], aday['neden'] = tazelik_kirpimdan(goruntu, aday['kutu'], a['urun'])
+
+
+SON_TARAMA = {'zaman': None}   # son fotoğrafın zamanı: Girenler / Çıkanlar sadece bu fotoğraftakileri gösterir
+
+
+def konumlu_tara(yol, zaman, takip):
+    SON_TARAMA['zaman'] = zaman.isoformat(timespec='seconds')   # raf_omru olaylara bu biçimde yazıyor
+    sistem.tarama_basla()                                       # Ollama uyarısını sıfırla
+    tespitler, goruntu, dusukler = yolo_tespit(yol)
+    if takip:
+        dusuk_guvenden_kurtar(tespitler, dusukler, goruntu)   # önce: aynı sınıf, düşük güven
+        konum_hafizasi(tespitler, goruntu)                    # sonra: başka sınıf sanılan ürün
+    tarama_isle(sistem.db, tespitler, zaman)
+    return tespitler
 
 
 @app.post('/api/tara')
@@ -345,11 +581,13 @@ def tara():
         zaman_farki['saat'] = 0
         print('[tara] Önceki liste temizlendi, yeni fotoğraf taranıyor:', os.path.basename(yol))
 
-    tespitler = sistem.tara(yol, simdi())
+    KAYNAK['deger'] = request.form.get('kaynak') if request.form.get('kaynak') in ('ollama', 'birlikte') else 'yerel'
+    tespitler = konumlu_tara(yol, simdi(), takip)
     ozet =[{'ad': TR.get(t['sinif'], (t['sinif'], ''))[0], 'emoji': TR.get(t['sinif'], ('', '🥫'))[1],
              'tazelik': TAZELIK_TR.get(t['tazelik']) if t['tazelik'] else None,
-             'tazelik_kod': t['tazelik']} for t in tespitler]
-    return jsonify({'gorsel': isaretli_gorsel(yol, tespitler), 'tespitler': ozet, **envanter_json()})
+             'tazelik_kod': t['tazelik'], 'neden': t.get('neden', '')} for t in tespitler]
+    return jsonify({'gorsel': isaretli_gorsel(yol, tespitler), 'tespitler': ozet, 'uyari': sistem.uyari,
+                    **envanter_json()})
 
 
 @app.post('/api/zaman')
@@ -365,6 +603,7 @@ def zaman():
 @app.post('/api/bosalt')
 def bosalt():
     listeyi_sil()
+    SON_TARAMA['zaman'] = None
     zaman_farki['gun'] = zaman_farki['saat'] = 0
     return jsonify(envanter_json())
 
@@ -505,6 +744,8 @@ SAYFA = r"""<!DOCTYPE html>
   .bulunan li.taze{border-color:var(--feslegen)}
   .bulunan li.orta{border-color:var(--tereyag)}
   .bulunan li.curuk{border-color:var(--domates);color:var(--domates)}
+  .bulunan li.belirsiz{border-color:var(--krom);border-style:dashed;color:var(--soluk)}
+  .urun .etiket.belirsiz{color:#6B5A1E}
   .durum{min-height:1.5em;margin:12px 0 0;font-size:.95rem}
   .durum.hata{color:var(--domates)}
 
@@ -564,7 +805,14 @@ SAYFA = r"""<!DOCTYPE html>
   .hareketler .zaman{font-size:.85rem;color:var(--soluk);white-space:nowrap}
   .hareketler li.eklendi .metin b{color:var(--feslegen)}
   .hareketler li.cikarildi .metin b{color:var(--domates)}
-  .hareketler li.tazelik .metin b{color:#9A6B0E}
+  .hareketler li.tazelik .metin b,.hareketler li.iyilesme_bekliyor .metin b{color:#9A6B0E}
+  .hareket-iki{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px}
+  .hareketler h3 .sayi{font-weight:400;color:var(--soluk);font-size:.85rem;margin-left:4px}
+  .hareketler .bos{padding:10px 12px;color:var(--soluk);font-size:.85rem;border:1px dashed var(--cam);border-radius:12px}
+  @media (max-width:900px){.hareket-iki{grid-template-columns:1fr}}
+  .gecmis{margin-top:16px}
+  .gecmis summary{cursor:pointer;font-weight:600;padding:6px 0}
+  .gecmis ol{margin-top:8px}
 
   /* Saklama ve yemek sayfası */
   main.oneri{grid-template-columns:minmax(300px,1fr) minmax(300px,1fr);align-items:start}
@@ -612,6 +860,33 @@ SAYFA = r"""<!DOCTYPE html>
     .yeni{animation:gir .5s ease-out}
     @keyframes gir{from{transform:translateY(-6px);opacity:0}to{transform:none;opacity:1}}
   }
+  /* Bildirimler (arayuz13) */
+  .sekme{position:relative}
+  .bildirim-rozet{position:absolute;top:-8px;right:-8px;min-width:22px;height:22px;padding:0 6px;border-radius:999px;
+    background:#E5413A;color:#fff;font-size:.78rem;font-weight:700;line-height:22px;text-align:center;
+    box-shadow:0 0 0 2px var(--kapi);animation:rozetGir .35s ease-out}
+  @keyframes rozetGir{0%{transform:scale(0)}70%{transform:scale(1.2)}100%{transform:scale(1)}}
+  .bildirim-liste{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+  .bildirim{display:grid;grid-template-columns:44px 1fr auto;gap:4px 12px;align-items:center;padding:12px 14px;
+    border:1px solid #E2E8E4;border-radius:14px;background:#fff}
+  .bildirim .emoji{font-size:1.8rem;grid-column:1;grid-row:1 / span 2;text-align:center}
+  .bildirim .baslik{font-weight:600;grid-column:2;grid-row:1}
+  .bildirim .zaman{font-size:.8rem;color:#6B7F77;grid-column:3;grid-row:1;white-space:nowrap}
+  .bildirim .mesaj{grid-row:2;grid-column:2 / span 2;font-size:.9rem;color:#4A5D55}
+  .bildirim.yeni{border-color:#E9B3A8;background:#FBF2F0}
+  .bildirim.yeni .baslik::after{content:'Yeni';margin-left:8px;font-size:.7rem;font-weight:700;color:#fff;
+    background:#E5413A;border-radius:999px;padding:1px 8px;vertical-align:middle}
+  .bildirim.curuk .mesaj{color:var(--domates)}
+  .bildirim.cikti{opacity:.55}
+  .bildirim.cikti .mesaj::after{content:' (artık dolapta değil)'}
+  #toast-yer{position:fixed;right:20px;bottom:20px;z-index:50;display:flex;flex-direction:column;gap:10px;align-items:flex-end}
+  #sayfa-bildirim .kapak{grid-column:1 / -1;max-width:760px}
+  .toast{display:flex;gap:12px;align-items:center;max-width:340px;
+    background:#1E3A32;color:#F8FBF9;border-radius:14px;padding:12px 16px;box-shadow:0 8px 24px rgba(0,0,0,.25);
+    cursor:pointer;animation:toastGir .3s ease-out}
+  .toast .emoji{font-size:1.6rem}
+  .toast small{display:block;opacity:.8}
+  @keyframes toastGir{from{transform:translateY(20px);opacity:0}to{transform:none;opacity:1}}
 </style>
 </head>
 <body>
@@ -627,6 +902,7 @@ SAYFA = r"""<!DOCTYPE html>
 <nav class="sekmeler" aria-label="Sayfalar">
   <button type="button" class="sekme aktif" data-sayfa="buzdolabi" aria-current="page">Buzdolabım</button>
   <button type="button" class="sekme" data-sayfa="oneri" aria-current="false">Saklama ve yemek önerileri</button>
+  <button type="button" class="sekme" data-sayfa="bildirim" aria-current="false" id="bildirim-sekme">Bildirimler<span class="bildirim-rozet" id="bildirim-rozet" hidden></span></button>
 </nav>
 
 <main id="sayfa-buzdolabi">
@@ -641,11 +917,22 @@ SAYFA = r"""<!DOCTYPE html>
     </label>
 
     <label class="takip">
+      <span><b>Tazelik kararı</b>
+        <small>Eğittiğimiz model hızlıdır. "Yapay zekâ kontrolü" seçilirse, modelin taze dediği ürünlere bir de Ollama bakar; çürük görürse uyarır.</small></span>
+      <select id="kaynak" style="margin-left:auto">
+        <option value="yerel">Eğittiğimiz model</option>
+        <option value="birlikte">Eğittiğimiz model + yapay zekâ kontrolü</option>
+        <option value="ollama">Sadece yapay zekâ (Ollama)</option>
+      </select>
+    </label>
+
+    <label class="takip">
       <input type="checkbox" id="takip">
       <span><b>Takip modu</b>
         <small>Fotoğraflar aynı dolabın farklı saatlerde çekilmiş halleri sayılır. Liste silinmez, her yeni fotoğraf
-          bir saat sonrası gibi işlenir ve neyin eklenip çıkarıldığı "Son hareketler"de görünür.</small></span>
+          bir saat sonrası gibi işlenir. Önceki fotoğrafa göre girenler ve çıkanlar ayrı listelerde görünür.</small></span>
     </label>
+
 
     <div class="ornekler" id="ornekler" hidden>
       <p>Ya da örnek bir buzdolabı fotoğrafı dene:</p>
@@ -664,7 +951,8 @@ SAYFA = r"""<!DOCTYPE html>
     <div id="raflar"></div>
     <div class="hareketler" id="hareketler" hidden aria-live="polite"></div>
     <p class="not">Kalan günler, ürünün buzdolabına girdiği andan itibaren yaklaşık saklama sürelerine göre hesaplanır.
-      Tazelik tahmini deneme aşamasındadır, buzdolabı ışığında yanılabilir.
+      Model bir ürünün durumundan yeterince emin değilse "Emin değilim" yazar, o ürünü gözle kontrol et.
+      Domateslerde model sadece çürüklüğü güvenilir ölçebildiği için arada kalan domatesler "Emin değilim" görünür.
       <button class="dugme sessiz" id="bosalt">Listeyi temizle</button></p>
   </section>
 </main>
@@ -695,6 +983,19 @@ SAYFA = r"""<!DOCTYPE html>
   </section>
 </main>
 
+<main id="sayfa-bildirim" hidden>
+  <section class="kapak" aria-labelledby="bildirim-baslik">
+    <div class="ust">
+      <h2 id="bildirim-baslik">Bildirimler</h2>
+      <span class="sayac" id="bildirim-sayac"></span>
+    </div>
+    <p class="alt">Bir ürün "Hemen tüket" grubuna düştüğünde (1 gün veya daha az kaldığında ya da çürük göründüğünde) burada bildirim çıkar.</p>
+    <ol class="bildirim-liste" id="bildirim-liste" aria-live="polite"></ol>
+  </section>
+</main>
+
+<div id="toast-yer" aria-live="assertive"></div>
+
 <script>
 const $ = s => document.querySelector(s);
 const RAFLAR = [
@@ -712,18 +1013,20 @@ function gunYazi(k){
 }
 function etiket(u){
   if (u.tazelik_kod === 'curuk') return 'Çürük görünüyor, at';
+  if (u.tazelik_kod === 'belirsiz') return 'Emin değilim, gözle kontrol et';
   if (u.kalan <= 0) return 'Süresi doldu';
   return u.tazelik || '';
 }
 
 function ciz(veri){
+  rozetGuncelle(veri.bildirim_okunmamis || 0, veri.yeni_bildirimler || []);
   $('#tarih').textContent = veri.simdi;
   const farklar = [];
   if (veri.gun_farki) farklar.push(veri.gun_farki + ' gün');
   if (veri.saat_farki) farklar.push(veri.saat_farki + ' saat');
   $('#fark').textContent = farklar.length ? '(+' + farklar.join(' ') + ')' : '';
   $('#bugun').hidden = !farklar.length;
-  hareketCiz(veri.hareketler || []);
+  hareketCiz(veri.hareketler || [], veri.urunler || []);
   const u = veri.urunler;
   $('#sayac').textContent = u.length ? u.length + ' ürün' : '';
   if (!u.length){
@@ -739,7 +1042,7 @@ function ciz(veri){
         <span class="giris">Girdi: ${x.giris}</span>
         <span class="kalan">${gunYazi(x.kalan)} kaldı</span>
         <span class="cubuk" aria-hidden="true"><span style="width:${Math.round(x.oran*100)}%"></span></span>
-        ${etiket(x) ? `<span class="etiket">${etiket(x)}</span>` : ''}
+        ${etiket(x) ? `<span class="etiket ${x.tazelik_kod === 'belirsiz' ? 'belirsiz' : ''}">${etiket(x)}</span>` : ''}
       </article>`).join('') : '<p class="bos-raf">Bu rafta ürün yok.</p>';
     return `<div class="raf ${r.sinif}">
       <h3>${r.sinif === 'hemen' ? UYARI : `<span class="nokta" style="background:${r.renk}"></span>`}${r.baslik} <small>${r.aciklama}</small></h3>
@@ -748,17 +1051,32 @@ function ciz(veri){
   oncekiIdler = new Set(u.map(x => x.id));
 }
 
-function hareketCiz(liste){
+function hareketCiz(liste, urunler){
   const kutu = $('#hareketler');
   kutu.hidden = !$('#takip').checked || !liste.length;
   if (kutu.hidden) return;
-  const simge = {eklendi:'＋', cikarildi:'−', tazelik:'↻'};
-  kutu.innerHTML = '<h3>Son hareketler</h3><ol>' + liste.map(h => `
+  const simge = {eklendi:'＋', cikarildi:'−', tazelik:'↻', iyilesme_bekliyor:'?', tazelik_yok_sayildi:'＝'};
+  const satir = (h, kisa) => `
     <li class="${h.olay}">
       <span class="simge" aria-hidden="true">${h.emoji}</span>
-      <span class="metin"><b>${simge[h.olay]}</b> ${h.metin}${h.aciklama ? `<small>${h.aciklama}</small>` : ''}</span>
+      <span class="metin"><b>${simge[h.olay] || ''}</b> ${kisa ? h.ad : h.metin}${h.aciklama ? `<small>${h.aciklama}</small>` : ''}</span>
       <span class="zaman">${h.saat}</span>
-    </li>`).join('') + '</ol>';
+    </li>`;
+  const bolum = (baslik, l, bos, kisa) => `<section><h3>${baslik}<span class="sayi">${l.length}</span></h3>` +
+    (l.length ? `<ol>${l.map(h => satir(h, kisa)).join('')}</ol>` : `<p class="bos">${bos}</p>`) + '</section>';
+  // Üstteki listeler sadece SON fotoğraftaki değişiklikler: önceki fotoğrafa göre ne girdi, ne çıktı
+  const son = liste.filter(h => h.son);
+  const girenler = son.filter(h => h.olay === 'eklendi');
+  const cikanlar = son.filter(h => h.olay === 'cikarildi');
+  const tazelik  = son.filter(h => h.olay !== 'eklendi' && h.olay !== 'cikarildi');
+  kutu.innerHTML =
+    '<div class="hareket-iki">' +
+      bolum('Bu fotoğrafta girenler', girenler, 'Önceki fotoğrafa göre yeni ürün yok.', true) +
+      bolum('Bu fotoğrafta çıkanlar', cikanlar, 'Önceki fotoğrafa göre eksilen ürün yok.', true) +
+    '</div>' +
+    (tazelik.length ? bolum('Tazelik değişimleri', tazelik, '', false) : '') +
+    `<details class="gecmis"><summary>Tüm geçmiş (${liste.length} hareket)</summary>` +
+      `<ol>${liste.map(h => satir(h, false)).join('')}</ol></details>`;
 }
 
 async function istek(url, secenek){
@@ -770,18 +1088,22 @@ async function istek(url, secenek){
 
 async function tara(formVeri){
   $('#durum').className = 'durum';
-  $('#durum').textContent = 'Taranıyor… Modeller birkaç saniye içinde sonuç verecek.';
+  $('#durum').textContent = $('#kaynak').value !== 'yerel'
+    ? 'Taranıyor… Yapay zekâ her ürüne ayrı bakıyor, ürün başına birkaç saniye sürebilir. İlk taramada model yüklendiği için daha uzun sürer.'
+    : 'Taranıyor… Modeller birkaç saniye içinde sonuç verecek.';
   document.querySelectorAll('button').forEach(b => b.disabled = true);
   try {
     formVeri.append('takip', $('#takip').checked ? '1' : '0');
+    formVeri.append('kaynak', $('#kaynak').value);
     const v = await istek('/api/tara', {method:'POST', body:formVeri});
     const tz = v.tespitler.filter(t => t.tazelik).length;
     $('#durum').textContent = v.tespitler.length
       ? `${v.tespitler.length} ürün bulundu` + (tz ? `, ${tz} tanesinin tazeliği kontrol edildi.` : '.')
       : 'Bu fotoğrafta tanınan bir ürün bulunamadı.';
+    if (v.uyari) $('#durum').textContent += ' ' + v.uyari;
     $('#sonuc').innerHTML = `<img src="${v.gorsel}" alt="İşaretlenmiş buzdolabı fotoğrafı">
       <ul class="bulunan">${v.tespitler.map(t =>
-        `<li class="${t.tazelik_kod||''}">${t.emoji} ${t.ad}${t.tazelik ? ' (' + t.tazelik.toLowerCase() + ')' : ''}</li>`).join('')}</ul>`;
+        `<li class="${t.tazelik_kod||''}"${t.neden ? ` title="${t.neden.replace(/"/g, '&quot;')}"` : ''}>${t.emoji} ${t.ad}${t.tazelik ? ' (' + t.tazelik.toLowerCase() + ')' : ''}</li>`).join('')}</ul>`;
     ciz(v);
   } catch(e){
     $('#durum').className = 'durum hata';
@@ -806,6 +1128,7 @@ birak.addEventListener('drop', e => {
 $('#ileri').addEventListener('click', async () => {
   ciz(await istek('/api/zaman', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({gun:1})}));
   if (!$('#sayfa-oneri').hidden) oneriYukle();
+  if (!$('#sayfa-bildirim').hidden) bildirimYukle();
 });
 $('#bugun').addEventListener('click', async () => {
   ciz(await istek('/api/zaman', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sifirla:true})}));
@@ -825,6 +1148,8 @@ $('#bosalt').addEventListener('click', async () => {
 function sayfaAc(ad){
   $('#sayfa-buzdolabi').hidden = ad !== 'buzdolabi';
   $('#sayfa-oneri').hidden = ad !== 'oneri';
+  $('#sayfa-bildirim').hidden = ad !== 'bildirim';
+  if (ad === 'bildirim') bildirimYukle();
   document.querySelectorAll('.sekme').forEach(b => {
     const aktif = b.dataset.sayfa === ad;
     b.classList.toggle('aktif', aktif);
@@ -894,6 +1219,50 @@ function oneriCiz(v){
     ? 'Diğer ürünler için saklama rehberi (' + diger.length + ')'
     : 'Tüm ürünler için saklama rehberi (' + diger.length + ')';
   $('#rehber-tum').open = !icerde.length;
+}
+
+/* ---------- Bildirimler ---------- */
+const BASLIK = document.title;
+let sonOkunmamis = 0, gosterilenler = new Set();
+function rozetGuncelle(n, yeniler){
+  const r = $('#bildirim-rozet');
+  if (!$('#sayfa-bildirim').hidden && n){            // sayfa açıkken gelen bildirim hemen okunur
+    bildirimYukle(); return;
+  }
+  r.hidden = !n; r.textContent = n > 99 ? '99+' : n;
+  document.title = n ? `(${n}) ${BASLIK}` : BASLIK;
+  $('#bildirim-sekme').setAttribute('aria-label', n ? `Bildirimler, ${n} okunmamış` : 'Bildirimler');
+  if (n > sonOkunmamis) yeniler.filter(b => !gosterilenler.has(b.no)).forEach(toastGoster);
+  sonOkunmamis = n;
+}
+function toastGoster(b){
+  gosterilenler.add(b.no);
+  const t = document.createElement('div');
+  t.className = 'toast'; t.setAttribute('role', 'status');
+  t.innerHTML = `<span class="emoji" aria-hidden="true">${b.emoji}</span><span><b>${b.ad}</b><small>${b.mesaj}</small></span>`;
+  t.addEventListener('click', () => { t.remove(); sayfaAc('bildirim'); });
+  $('#toast-yer').appendChild(t);
+  setTimeout(() => t.remove(), 5000);
+}
+function bildirimCiz(liste){
+  $('#bildirim-sayac').textContent = liste.length ? liste.length + ' bildirim' : '';
+  $('#bildirim-liste').innerHTML = liste.length ? liste.map(b => `
+    <li class="bildirim ${b.okundu ? '' : 'yeni'} ${b.neden === 'curuk' ? 'curuk' : ''} ${b.dolapta ? '' : 'cikti'}">
+      <span class="emoji" aria-hidden="true">${b.emoji}</span>
+      <span class="baslik">${b.ad} ${b.neden === 'curuk' ? 'bozulmuş görünüyor' : 'hemen tüketilmeli'}</span>
+      <span class="zaman">${b.zaman}</span>
+      <span class="mesaj">${b.mesaj}</span>
+    </li>`).join('')
+    : '<div class="bos"><div class="buyuk">🔔</div>Henüz bildirim yok. Bir ürün hemen tüketilmesi gereken duruma gelince burada görünür.</div>';
+}
+async function bildirimYukle(){
+  try {
+    const v = await istek('/api/bildirimler');
+    bildirimCiz(v.bildirimler);                        // "Yeni" etiketleri bu açılışta görünür
+    if (v.okunmamis) await istek('/api/bildirimler/okundu', {method:'POST'});
+    sonOkunmamis = 0;
+    $('#bildirim-rozet').hidden = true; document.title = BASLIK;
+  } catch(e){ $('#bildirim-liste').innerHTML = `<p class="durum hata">${e.message}</p>`; }
 }
 
 async function oneriYukle(){
